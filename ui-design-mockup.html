@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>冰壶比赛界面 UI 设计图</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: #1a2028;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif;
+        }
+
+        /* ========== 设计图外框 ========== */
+        .mockup-wrapper {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 20px;
+        }
+
+        .mockup-label {
+            color: #8899aa;
+            font-size: 13px;
+            letter-spacing: 4px;
+            text-transform: uppercase;
+        }
+
+        /* ========== 手机屏幕模拟 ========== */
+        .phone-frame {
+            width: 375px;
+            height: 667px;
+            border-radius: 20px;
+            overflow: hidden;
+            box-shadow:
+                0 0 0 3px #2a2a2a,
+                0 0 0 6px #1a1a1a,
+                0 20px 60px rgba(0,0,0,0.6);
+            position: relative;
+        }
+
+        /* ========== 冰面背景 ========== */
+        .ice-surface {
+            width: 100%;
+            height: 100%;
+            position: relative;
+            overflow: hidden;
+
+            /*
+               真实冰壶场地的冰面颜色：冷静的蓝白色调
+               底部更偏白（反光/磨砂效果），整体为冷色调
+            */
+            background:
+                /* 底层：微妙的冰面纹理 */
+                radial-gradient(ellipse at 30% 40%, rgba(200, 215, 228, 0.4) 0%, transparent 60%),
+                radial-gradient(ellipse at 70% 20%, rgba(185, 200, 215, 0.3) 0%, transparent 55%),
+                radial-gradient(ellipse at 50% 80%, rgba(210, 220, 232, 0.5) 0%, transparent 50%),
+                /* 主色：真实冰面颜色 */
+                linear-gradient(
+                    180deg,
+                    #d4dee8 0%,
+                    #d9e2eb 15%,
+                    #dce5ed 35%,
+                    #dfe7ef 55%,
+                    #e1e8f0 75%,
+                    #e4ebf2 100%
+                );
+
+            /* 模拟冰面微细划痕纹理 */
+            background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%;
+        }
+
+        .ice-surface::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            background:
+                repeating-linear-gradient(
+                    0deg,
+                    transparent,
+                    transparent 3px,
+                    rgba(255,255,255,0.06) 3px,
+                    rgba(255,255,255,0.06) 4px
+                ),
+                repeating-linear-gradient(
+                    90deg,
+                    transparent,
+                    transparent 8px,
+                    rgba(200,210,220,0.04) 8px,
+                    rgba(200,210,220,0.04) 9px
+                );
+            pointer-events: none;
+        }
+
+        /* 冰面光泽反光 */
+        .ice-surface::after {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: -30%;
+            width: 60%;
+            height: 100%;
+            background: linear-gradient(
+                90deg,
+                transparent 0%,
+                rgba(255,255,255,0.08) 30%,
+                rgba(255,255,255,0.12) 50%,
+                rgba(255,255,255,0.08) 70%,
+                transparent 100%
+            );
+            pointer-events: none;
+        }
+
+        /* ========== 场地标线 ========== */
+        .rink-markings {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+        }
+
+        /* 边线 */
+        .side-line-l,
+        .side-line-r {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 1px;
+            background: rgba(100,120,140,0.2);
+        }
+        .side-line-l { left: 40px; }
+        .side-line-r { right: 40px; }
+
+        /* 大本营（House）同心圆 */
+        .house {
+            position: absolute;
+            left: 50%;
+            top: 18%;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+        }
+
+        .house .ring-outer {
+            width: 120px;
+            height: 120px;
+            border-radius: 50%;
+            border: 1.5px solid rgba(200,40,50,0.35);
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+        }
+        .house .ring-mid {
+            width: 80px;
+            height: 80px;
+            border-radius: 50%;
+            border: 1.5px solid rgba(255,255,255,0.5);
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+        }
+        .house .ring-inner {
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            border: 1.5px solid rgba(200,40,50,0.35);
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+        }
+        .house .button {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: rgba(100,120,140,0.5);
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+        }
+
+        /* 横线 */
+        .line-hog {
+            position: absolute;
+            left: 40px; right: 40px;
+            top: 45%;
+            height: 1px;
+            background: rgba(100,120,140,0.2);
+        }
+
+        .line-back {
+            position: absolute;
+            left: 40px; right: 40px;
+            top: 12%;
+            height: 1px;
+            background: rgba(100,120,140,0.2);
+        }
+
+        /* ========== 左侧信息栏面板 ========== */
+        .info-panel {
+            position: absolute;
+            top: 16px;
+            left: 16px;
+            z-index: 10;
+
+            /* 半透明毛玻璃卡片效果 */
+            background: rgba(220, 228, 238, 0.75);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+
+            border-radius: 12px;
+            padding: 14px 18px;
+            min-width: 120px;
+
+            /* 微弱边框与阴影 */
+            border: 1px solid rgba(255,255,255,0.5);
+            box-shadow:
+                0 2px 12px rgba(40,50,60,0.12),
+                inset 0 1px 0 rgba(255,255,255,0.4);
+        }
+
+        /* ========== 局数信息 — 左侧最顶部 ========== */
+        .round-info {
+            text-align: center;
+            margin-bottom: 12px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid rgba(100,120,140,0.25);
+        }
+
+        .round-label {
+            font-size: 11px;
+            font-weight: 400;
+            color: #5a6c7e;
+            letter-spacing: 1px;
+            margin-bottom: 2px;
+        }
+
+        .round-number {
+            font-size: 22px;
+            font-weight: 700;
+            color: #2c3e50;
+            line-height: 1;
+        }
+
+        .round-total {
+            font-size: 11px;
+            color: #7f8c8d;
+            font-weight: 400;
+        }
+
+        /* ========== 队伍信息 - 垂直排列 ========== */
+        .team-info {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .team-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            justify-content: center;
+        }
+
+        .team-name {
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1px;
+        }
+
+        .team-name.blue { color: #1f6da8; }
+        .team-name.red  { color: #c0392b; }
+
+        .team-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+        .team-dot.blue { background: #1f6da8; }
+        .team-dot.red  { background: #c0392b; }
+
+        .team-score {
+            font-size: 22px;
+            font-weight: 700;
+            font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+            letter-spacing: 1px;
+            min-width: 28px;
+            text-align: center;
+        }
+        .team-score.blue { color: #1f6da8; }
+        .team-score.red  { color: #c0392b; }
+
+        /* 分隔线 */
+        .team-divider {
+            height: 1px;
+            background: rgba(100,120,140,0.2);
+            margin: 2px 0;
+        }
+
+        /* ========== 底部提示文字 ========== */
+        .hint-text {
+            position: absolute;
+            bottom: 24px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-size: 10px;
+            color: rgba(120,140,155,0.6);
+            letter-spacing: 2px;
+            pointer-events: none;
+        }
+
+        /* ========== 设计说明标注 ========== */
+        .annotations {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            z-index: 20;
+        }
+
+        .annotation {
+            position: absolute;
+            font-size: 10px;
+            color: rgba(80,100,120,0.7);
+            padding: 3px 8px;
+            background: rgba(255,255,255,0.5);
+            border-radius: 3px;
+            white-space: nowrap;
+        }
+
+        .annotation-line {
+            position: absolute;
+            border-left: 1px dashed rgba(80,100,120,0.3);
+        }
+    </style>
+</head>
+<body>
+
+<div class="mockup-wrapper">
+    <div class="mockup-label">冰壶比赛 · UI 设计原型</div>
+
+    <!-- 手机屏幕模拟 -->
+    <div class="phone-frame">
+        <div class="ice-surface">
+
+            <!-- 场地标线 -->
+            <div class="rink-markings">
+                <div class="side-line-l"></div>
+                <div class="side-line-r"></div>
+                <div class="line-hog"></div>
+                <div class="line-back"></div>
+                <div class="house">
+                    <div class="ring-outer"></div>
+                    <div class="ring-mid"></div>
+                    <div class="ring-inner"></div>
+                    <div class="button"></div>
+                </div>
+            </div>
+
+            <!-- ========== 左侧信息栏 ========== -->
+            <div class="info-panel">
+
+                <!-- 局数 — 最顶部 -->
+                <div class="round-info">
+                    <div class="round-label">局　数</div>
+                    <div class="round-number">3</div>
+                    <div class="round-total">/ 10 局</div>
+                </div>
+
+                <!-- 蓝队 — 垂直第一行 -->
+                <div class="team-info">
+                    <div class="team-row">
+                        <div class="team-dot blue"></div>
+                        <span class="team-name blue">蓝　队</span>
+                        <span class="team-score blue">05</span>
+                    </div>
+
+                    <!-- 分隔线 -->
+                    <div class="team-divider"></div>
+
+                    <!-- 红队 — 垂直第二行 -->
+                    <div class="team-row">
+                        <div class="team-dot red"></div>
+                        <span class="team-name red">红　队</span>
+                        <span class="team-score red">03</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 底部提示 -->
+            <div class="hint-text">滑动发球</div>
+        </div>
+    </div>
+</div>
+
+</body>
+</html>

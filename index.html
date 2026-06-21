@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>冰壶对战</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+            tap-highlight-color: transparent;
+        }
+        #game-canvas {
+            touch-action: none;
+        }
+        body {
+            background: #b8c8d8;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'HarmonyOS Sans SC', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif;
+            overflow: hidden;
+        }
+        #game-container {
+            position: relative;
+            width: 375px;
+            height: 667px;
+            background: #d4dee8;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.5);
+        }
+        #game-canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container">
+        <canvas id="game-canvas" width="375" height="667"></canvas>
+    </div>
+
+    <!-- 模块加载顺序（按依赖关系） -->
+    <script src="js/config.js"></script>
+    <script src="js/entities/stone.js"></script>
+    <script src="js/game/scoring.js"></script>
+    <script src="js/effects/particles.js"></script>
+    <script src="js/effects/round-result.js"></script>
+    <script src="js/physics/world.js"></script>
+    <script src="js/render/ice.js"></script>
+    <script src="js/render/stone-render.js"></script>
+    <script src="js/render/slingshot.js"></script>
+    <script src="js/ai/ai-player.js"></script>
+    <script src="js/render/ui.js"></script>
+    <script src="js/game/main.js"></script>
+</body>
+</html>

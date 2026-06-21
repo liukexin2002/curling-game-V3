@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Environment
+.env
+.env.local
+.env.production
+
+# Build
+dist/
+build/
+.miniprogram/
+
+# Cloud function dev
+cloudfunctions/*/node_modules/
+
+# Private config (contains sensitive info)
+project.private.config.json
