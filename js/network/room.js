@@ -226,16 +226,12 @@
                 var result = {
                     statusChanged: false,
                     newStatus: room.status,
-                    newShot: null,
-                    gameState: room.gameState
+                    newShot: null
                 };
 
-                // 检测是否有新的投壶
-                if (room.shotLog && room.shotLog.length > 0) {
-                    var lastShot = room.shotLog[room.shotLog.length - 1];
-                    if (lastShot.timestamp > lastKnownUpdate) {
-                        result.newShot = lastShot;
-                    }
+                // 检测是否有新的投壶（从 latestShot 读取，避免 shotLog 数组无限增长）
+                if (room.latestShot && room.latestShot.timestamp > lastKnownUpdate) {
+                    result.newShot = room.latestShot;
                 }
 
                 // 检测状态是否变化
@@ -284,10 +280,10 @@
             timestamp: Date.now()
         };
 
-        // 使用 push 追加到 shotLog 数组
+        // 使用 latestShot 覆盖（不 push 到 shotLog 数组，防止文档突破 1MB）
         db.collection('rooms').doc(roomDocId).update({
             data: {
-                shotLog: db.command.push([shotEntry]),
+                latestShot: shotEntry,
                 'gameState.lastUpdate': Date.now()
             }
         }).then(function() {

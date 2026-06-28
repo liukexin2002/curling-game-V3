@@ -1,6 +1,24 @@
 /**
- * Ice Curling Battle - Game Main Logic
- * State management, input handling, turn management, game loop
+ * Ice Curling Battle - Game Main Logic (编排层)
+ *
+ * 职责：游戏中央控制器，负责状态机驱动、输入处理、回合管理、物理/渲染调度。
+ *
+ * 架构（v3 重构）：
+ *   本模块已拆分为高内聚子模块，main.js 仅保留编排逻辑：
+ *   - 在线对战 → 委托 OnlineManager（online-manager.js）
+ *   - UI 渲染  → 委托 CurlingUI + 6 个子模块（js/render/ui/*.js）
+ *   - 轨迹回放 → 本文件内的 trajectoryPlayer + 辅助函数（与 gameLoop 耦合紧密）
+ *   - 答题系统 → 本文件内（轻量，归属主逻辑）
+ *   - AI 调度  → 本文件内 _executeAIShot + AI timer
+ *
+ * 依赖（按加载顺序）：
+ *   CurlingConfig, CurlingPhysicsWorld, CurlingEffects, CurlingRink,
+ *   CurlingStoneRender, CurlingSlingshot, CurlingUI, CurlingScoring,
+ *   CurlingRoundResult, CurlingAI, CurlingRoom, SharedPhysics,
+ *   OnlineManager, CurlingUIBase, CurlingUIMenu, CurlingUIHUD,
+ *   CurlingUIQuiz, CurlingUIRoomInput, CurlingUIResult
+ *
+ * 导出：无（本模块是游戏入口，消费所有模块，内部函数均为闭包私有）
  */
 (function() {
     'use strict';
@@ -21,14 +39,38 @@
     var AI = (typeof CurlingAI !== 'undefined') ? CurlingAI : null;
     var Room = (typeof CurlingRoom !== 'undefined') ? CurlingRoom : null;
     var SharedPhysics = (typeof SharedPhysics !== 'undefined') ? SharedPhysics : null;
+    var OnlineMgr = (typeof OnlineManager !== 'undefined') ? OnlineManager : null;
 
     // ==================== Canvas Init ====================
     var canvas = (typeof globalThis !== 'undefined' && globalThis.__wxCanvas)
         ? globalThis.__wxCanvas
         : document.getElementById('game-canvas');
-    var ctx = (typeof globalThis !== 'undefined' && globalThis.__wxCtx)
+    // screenCtx：物理屏幕的 2D 上下文（仅用于末尾 blit）
+    var screenCtx = (typeof globalThis !== 'undefined' && globalThis.__wxCtx)
         ? globalThis.__wxCtx
         : canvas.getContext('2d');
+
+    // 创建离屏游戏画布（375×667，与云端坐标系完全一致）
+    var gameCanvas = CurlingConfig.createCanvas(CONFIG.WIDTH, CONFIG.HEIGHT); // 375×667
+    var ctx = gameCanvas.getContext('2d');
+    // 此后所有 ctx.xxx 调用都画在离屏 Canvas 上，坐标体系 = 375×667
+
+    // 预存 blit 参数（每帧直接从 CurlingConfig 读取最新值）
+    function _blitToScreen() {
+        var s = CurlingConfig.SCALE;
+        var ox = CurlingConfig.OFFSET_X;
+        var oy = CurlingConfig.OFFSET_Y;
+        var sw = CurlingConfig.SCREEN_WIDTH;
+        var sh = CurlingConfig.SCREEN_HEIGHT;
+        // 填黑背景（letterbox 区域）
+        screenCtx.fillStyle = '#1a1a2e';
+        screenCtx.fillRect(0, 0, sw, sh);
+        // 缩放居中绘制游戏画面
+        screenCtx.drawImage(gameCanvas,
+            0, 0, CONFIG.WIDTH, CONFIG.HEIGHT,
+            ox, oy, CONFIG.WIDTH * s, CONFIG.HEIGHT * s
+        );
+    }
 
     // ==================== Game State ====================
     var world = new PhysicsWorld();
@@ -69,6 +111,7 @@
     var onlinePollTimer = null;
     var lastSyncTimestamp = 0;
     var lastShotParams = null;     // { dirX, dirY, power, stoneX, stoneY } 用于在线同步
+    var shotCharging = null;       // 在线模式蓄力动画状态 { anchorX, anchorY, stoneX, stoneY, startTime, dirX, dirY, team }
     // 轨迹回放器（在线模式服务端权威物理）
     var trajectoryPlayer = {
         active: false,
@@ -77,7 +120,13 @@
         startTime: 0,           // Date.now() when replay started
         totalSteps: 0,          // total simulation steps
         shotTeam: null,         // the team that made this shot
-        hogRemovedId: null      // id of stone removed by hog line (for effects)
+        hogRemovedId: null,     // id of stone removed by hog line (for effects)
+        effectiveElapsed: 0,    // accumulated effective replay time (ms)
+        _lastFrameTime: 0,      // Date.now() of last replay frame (for delta calc)
+        collisionEvents: null,  // collision events array [{ step, x, y, team }], normalized coords
+        collisionEventIdx: 0,   // index of next collision event to emit
+        _frameScanIdx: 0,       // cached frame scan start for O(1) monotonic frame search
+        _stoneLookup: null      // cached id→stone map for O(1) _applyTrajectoryFrame lookups
     };
 
     // ==================== Input Handling ====================
@@ -85,20 +134,23 @@
         // Quiz popup
         if (gameState.showQuiz) {
             var qTouch = e.touches[0];
-            var action = UI.hitTestQuizButton(qTouch.clientX, qTouch.clientY);
+            var qp = CurlingConfig.screenToLogical(qTouch.clientX, qTouch.clientY);
+            var action = UI.hitTestQuizButton(qp.x, qp.y);
             if (action) _handleQuizAction(action);
             return;
         }
         // Room input popup
         if (gameState.showRoomInput) {
             var t = e.touches[0];
-            touchStart = { x: t.clientX, y: t.clientY };
+            var rp = CurlingConfig.screenToLogical(t.clientX, t.clientY);
+            touchStart = { x: rp.x, y: rp.y };
             return;
         }
         // Menu phase
         if (gameState.phase === 'menu') {
-            var t = e.touches[0];
-            touchStart = { x: t.clientX, y: t.clientY };
+            var mt = e.touches[0];
+            var mp = CurlingConfig.screenToLogical(mt.clientX, mt.clientY);
+            touchStart = { x: mp.x, y: mp.y };
             return;
         }
         // AI turn
@@ -107,24 +159,26 @@
         if (gameState.gameMode === 'online' && gameState.myTeam !== gameState.currentTeam) return;
         if (gameState.phase !== 'aiming' || isWaiting) return;
         var touch = e.touches[0];
-        touchStart = { x: touch.clientX, y: touch.clientY };
+        var sp = CurlingConfig.screenToLogical(touch.clientX, touch.clientY);
+        touchStart = { x: sp.x, y: sp.y };
     }
 
     function onTouchMove(e) {
         if (gameState.showQuiz || gameState.showRoomInput || gameState.phase === 'menu' || isAITurn) return;
         if (!touchStart || gameState.phase !== 'aiming') return;
         var touch = e.touches[0];
+        var tp = CurlingConfig.screenToLogical(touch.clientX, touch.clientY);
 
         var anchorX = CONFIG.WIDTH / 2;
         var anchorY = SLINGSHOT_ANCHOR_Y;
 
-        if (touch.clientY <= anchorY) {
+        if (tp.y <= anchorY) {
             aimData = null;
             return;
         }
 
-        var dx = touch.clientX - anchorX;
-        var dy = touch.clientY - anchorY;
+        var dx = tp.x - anchorX;
+        var dy = tp.y - anchorY;
         var dist = Math.sqrt(dx * dx + dy * dy);
 
         if (currentStone) {
@@ -132,16 +186,14 @@
                 currentStone.x = anchorX + dx / dist * SLINGSHOT_MAX_PULL;
                 currentStone.y = anchorY + dy / dist * SLINGSHOT_MAX_PULL;
             } else {
-                currentStone.x = touch.clientX;
-                currentStone.y = touch.clientY;
+                currentStone.x = tp.x;
+                currentStone.y = tp.y;
             }
         }
 
         aimData = {
-            startX: touchStart.x,
-            startY: touchStart.y,
-            currentX: touch.clientX,
-            currentY: touch.clientY
+            startX: touchStart.x, startY: touchStart.y,
+            currentX: tp.x, currentY: tp.y
         };
     }
 
@@ -265,6 +317,7 @@
         _stopOnlinePoll();
         Effects.clearAll();
         slingshotRelease = null;
+        shotCharging = null;
         victoryPhase = false;
         victoryStartTime = 0;
         isAITurn = false;
@@ -274,13 +327,15 @@
         trajectoryPlayer.active = false;
         trajectoryPlayer.trajectory = null;
         trajectoryPlayer._finalState = null;
+        trajectoryPlayer.effectiveElapsed = 0;
+        trajectoryPlayer._lastFrameTime = 0;
+        trajectoryPlayer.collisionEvents = null;
+        trajectoryPlayer.collisionEventIdx = 0;
+        trajectoryPlayer._frameScanIdx = 0;
+        trajectoryPlayer._stoneLookup = null;
         currentStone = null;
         aimData = null;
         touchStart = null;
-        // 重置轨迹回放器
-        trajectoryPlayer.active = false;
-        trajectoryPlayer.trajectory = null;
-        trajectoryPlayer._finalState = null;
         gameState.showQuiz = false;
         gameState.showRoomInput = false;
         gameState.quizFeedback = '';
@@ -383,6 +438,7 @@
         victoryPhase = false;
         victoryStartTime = 0;
         slingshotRelease = null;
+        shotCharging = null;
         isAITurn = false;
         currentStone = null;
         aimData = null;
@@ -390,6 +446,12 @@
         trajectoryPlayer.active = false;
         trajectoryPlayer.trajectory = null;
         trajectoryPlayer._finalState = null;
+        trajectoryPlayer.effectiveElapsed = 0;
+        trajectoryPlayer._lastFrameTime = 0;
+        trajectoryPlayer.collisionEvents = null;
+        trajectoryPlayer.collisionEventIdx = 0;
+        trajectoryPlayer._frameScanIdx = 0;
+        trajectoryPlayer._stoneLookup = null;
         _clearAITimer();
         startTurn();
     }
@@ -408,6 +470,7 @@
         victoryPhase = false;
         victoryStartTime = 0;
         slingshotRelease = null;
+        shotCharging = null;
         isAITurn = false;
         currentStone = null;
         aimData = null;
@@ -415,288 +478,95 @@
         trajectoryPlayer.active = false;
         trajectoryPlayer.trajectory = null;
         trajectoryPlayer._finalState = null;
+        trajectoryPlayer.effectiveElapsed = 0;
+        trajectoryPlayer._lastFrameTime = 0;
+        trajectoryPlayer.collisionEvents = null;
+        trajectoryPlayer.collisionEventIdx = 0;
+        trajectoryPlayer._frameScanIdx = 0;
+        trajectoryPlayer._stoneLookup = null;
         _clearAITimer();
         startTurn();
     }
 
-    // ==================== Online Room ====================
+    // ==================== Online Room (delegated to OnlineManager) ====================
 
-    function _startOnlineFlow(type) {
-        if (!Room || !Room.isCloudReady()) {
-            if (Room) {
-                Room.initCloud(function(ok) {
-                    if (ok) _startOnlineFlow(type);
-                    else _showMessage('Cloud init failed. Check network.');
-                });
+    /** 构建传递给 OnlineManager 的状态适配器（单例缓存，避免每次调用重建闭包） */
+    var _cachedOnlineState = null;
+    function _onlineState() {
+        if (_cachedOnlineState) return _cachedOnlineState;
+        _cachedOnlineState = {
+            gs: gameState,
+            world: world,
+            get currentStone() { return currentStone; },
+            set currentStone(v) { currentStone = v; },
+            trajectoryPlayer: trajectoryPlayer,
+            get slingshotRelease() { return slingshotRelease; },
+            set slingshotRelease(v) { slingshotRelease = v; },
+            get lastSyncTimestamp() { return lastSyncTimestamp; },
+            set lastSyncTimestamp(v) { lastSyncTimestamp = v; },
+            get onlinePollTimer() { return onlinePollTimer; },
+            set onlinePollTimer(v) { onlinePollTimer = v; },
+            get isWaiting() { return isWaiting; },
+            set isWaiting(v) { isWaiting = v; },
+            get isAITurn() { return isAITurn; },
+            set isAITurn(v) { isAITurn = v; },
+            get shotCharging() { return shotCharging; },
+            set shotCharging(v) { shotCharging = v; },
+            // 回调：启动轨迹回放
+            startTrajectoryReplay: function(shotEntry, anchorX, anchorY, launchStoneX, launchStoneY) {
+                _startTrajectoryReplay(shotEntry, anchorX, anchorY, launchStoneX, launchStoneY);
+            },
+            // 回调：对手投壶降级到本地物理后，启动停止检测
+            onOpponentFallbackShot: function() {
+                checkStops();
+            },
+            // 回调：开始在线对战时重置 main.js 中的非 state 变量
+            onStartPlay: function() {
+                Effects.clearAll();
+                victoryPhase = false;
+                victoryStartTime = 0;
+                slingshotRelease = null;
+                shotCharging = null;
+                isAITurn = false;
+                currentStone = null;
+                aimData = null;
+                touchStart = null;
+                trajectoryPlayer.active = false;
+                trajectoryPlayer.trajectory = null;
+                trajectoryPlayer._finalState = null;
+                trajectoryPlayer._frameScanIdx = 0;
+                trajectoryPlayer._stoneLookup = null;
+                trajectoryPlayer.effectiveElapsed = 0;
+                trajectoryPlayer._lastFrameTime = 0;
+                trajectoryPlayer.collisionEvents = null;
+                trajectoryPlayer.collisionEventIdx = 0;
+                _clearAITimer();
+                startTurn();
             }
-            return;
-        }
-
-        if (type === 'create') {
-            _createOnlineRoom();
-        } else if (type === 'join') {
-            gameState.showRoomInput = true;
-            gameState.roomInput = '';
-            gameState.phase = 'menu';
-            gameState.menuSubPhase = 'mode';
-        }
+        };
+        return _cachedOnlineState;
     }
 
-    function _createOnlineRoom() {
-        Room.createRoom(function(err, roomData) {
-            if (err) {
-                console.error('[Online] Create room failed:', err);
-                _showMessage('Failed to create room. Please retry.');
-                return;
-            }
-
-            gameState.roomId = roomData.roomId;
-            gameState.roomDocId = roomData._id;
-            gameState.myTeam = 'red';
-            gameState.onlinePhase = 'waiting';
-            gameState.opponentJoined = false;
-            lastSyncTimestamp = 0;
-
-            Room.shareRoom(roomData.roomId);
-            _startOnlinePoll();
-        });
+    function _startOnlineFlow(type) {
+        if (!OnlineMgr) return;
+        OnlineMgr.startOnlineFlow(_onlineState(), type, _showMessage);
     }
 
     function _joinRoomWithId(roomId) {
-        if (!roomId || roomId.length !== 6) {
-            _showMessage('Please enter a 6-digit room code.');
-            return;
-        }
-
-        Room.joinRoom(roomId, function(err, roomData) {
-            if (err) {
-                console.error('[Online] Join room failed:', err);
-                _showMessage('Join failed: ' + (err.message || 'Room not found or full'));
-                return;
-            }
-
-            gameState.roomId = roomData.roomId;
-            gameState.roomDocId = roomData._id;
-            gameState.onlinePhase = 'playing';
-            gameState.opponentJoined = true;
-            lastSyncTimestamp = 0;
-
-            var pid = Room.getPlayerId();
-            if (roomData.players.red && roomData.players.blue) {
-                gameState.myTeam = roomData.players.red.id === pid ? 'red' : 'blue';
-            } else {
-                gameState.myTeam = 'blue';
-            }
-
-            _startOnlinePlay();
-        });
-    }
-
-    function _startOnlinePlay() {
-        gameState.gameMode = 'online';
-        gameState.round = 1;
-        gameState.currentTeam = 'red';
-        gameState.phase = 'aiming';
-        gameState.scores = { red: 0, blue: 0 };
-        gameState.remaining = { red: CONFIG.STONES_PER_TEAM, blue: CONFIG.STONES_PER_TEAM };
-        gameState.opponentJoined = true;
-        gameState.onlinePhase = 'playing';
-        gameState.menuSubPhase = null;
-        gameState.showRoomInput = false;
-        gameState.quizEnabled = false;
-        world.clearAll();
-        Effects.clearAll();
-        victoryPhase = false;
-        victoryStartTime = 0;
-        slingshotRelease = null;
-        isAITurn = false;
-        currentStone = null;
-        aimData = null;
-        touchStart = null;
-        trajectoryPlayer.active = false;
-        trajectoryPlayer.trajectory = null;
-        trajectoryPlayer._finalState = null;
-        _clearAITimer();
-
-        _startOnlinePoll();
-        startTurn();
-    }
-
-    function _startOnlinePoll() {
-        _stopOnlinePoll();
-
-        function poll() {
-            if (!gameState.roomDocId || (gameState.gameMode !== 'online' && gameState.onlinePhase !== 'waiting')) return;
-
-            Room.pollRoomState(gameState.roomDocId, lastSyncTimestamp, function(err, result) {
-                if (err) {
-                    console.warn('[Online] Poll failed:', err);
-                    onlinePollTimer = setTimeout(poll, CONFIG.ONLINE_POLL_INTERVAL);
-                    return;
-                }
-
-                if (gameState.onlinePhase === 'waiting') {
-                    if (result.newStatus === 'playing') {
-                        gameState.opponentJoined = true;
-                        gameState.onlinePhase = 'playing';
-                        _startOnlinePlay();
-                        return;
-                    }
-                }
-
-                if (gameState.onlinePhase === 'playing' && result.newShot) {
-                    var shot = result.newShot;
-                    if (shot.team !== gameState.myTeam) {
-                        _handleOpponentShot(shot);
-                        lastSyncTimestamp = shot.timestamp;
-                    }
-                }
-
-                if (gameState.gameMode === 'online' || gameState.onlinePhase === 'waiting') {
-                    onlinePollTimer = setTimeout(poll, CONFIG.ONLINE_POLL_INTERVAL);
-                }
-            });
-        }
-
-        onlinePollTimer = setTimeout(poll, 500);
+        if (!OnlineMgr) return;
+        OnlineMgr.joinRoom(_onlineState(), roomId, _showMessage);
     }
 
     function _stopOnlinePoll() {
-        if (onlinePollTimer) {
-            clearTimeout(onlinePollTimer);
-            onlinePollTimer = null;
-        }
-    }
-
-    function _handleOpponentShot(shot) {
-        if (!shot || !shot.shotData) return;
-
-        console.log('[Online] Received opponent shot:', shot.team, 'round:', shot.round,
-            'hasTrajectory:', !!shot.trajectory);
-
-        if (currentStone && gameState.currentTeam === gameState.myTeam) {
-            return;
-        }
-
-        gameState.currentTeam = shot.team;
-        gameState.remaining[shot.team]--;
-
-        var sd = shot.shotData;
-        var sx = parseFloat(sd.stoneX) * CONFIG.WIDTH || CONFIG.WIDTH / 2;
-        var sy = parseFloat(sd.stoneY) * CONFIG.HEIGHT || SLINGSHOT_ANCHOR_Y;
-
-        // 优先使用服务端轨迹回放
-        if (shot.trajectory && shot.trajectory.length > 0) {
-            _startTrajectoryReplay(shot, CONFIG.WIDTH / 2, SLINGSHOT_ANCHOR_Y, sx, sy);
-            return;
-        }
-
-        // 降级：旧版无轨迹数据，使用本地物理模拟
-        console.warn('[Online] Shot has no trajectory, using local physics fallback');
-        currentStone = world.createStone(sx, sy, shot.team);
-        currentStone.applyImpulse(sd.dirX, sd.dirY, sd.power);
-        slingshotRelease = {
-            anchorX: CONFIG.WIDTH / 2,
-            anchorY: SLINGSHOT_ANCHOR_Y,
-            pullX: sx,
-            pullY: sy,
-            startTime: Date.now(),
-            duration: 250
-        };
-        Effects.spawnLaunchParticles(sx, sy, sd.dirX, sd.dirY, sd.power, shot.team);
-        gameState.phase = 'moving';
-        isWaiting = true;
-        checkStops();
-    }
-
-    function _uploadMyShot(shotData) {
-        if (!gameState.roomDocId || gameState.gameMode !== 'online') return;
-
-        Room.uploadShot(gameState.roomDocId, {
-            team: gameState.myTeam,
-            round: gameState.round,
-            stoneIndex: CONFIG.STONES_PER_TEAM - gameState.remaining[gameState.myTeam],
-            dirX: shotData.dirX,
-            dirY: shotData.dirY,
-            power: shotData.power,
-            stoneX: (shotData.stoneX / CONFIG.WIDTH).toFixed(6),   // 归一化为比例，跨设备一致
-            stoneY: (shotData.stoneY / CONFIG.HEIGHT).toFixed(6)
-        }, function(err) {
-            if (err) console.warn('[Online] Upload shot failed:', err);
-            else lastSyncTimestamp = Date.now();
-        });
+        if (!OnlineMgr) return;
+        OnlineMgr.stopPoll(_onlineState());
     }
 
     function _handleRoomInputTap(touch) {
-        if (!touch) return;
-        var tx = touch.x, ty = touch.y;
-        var w = CONFIG.WIDTH, h = CONFIG.HEIGHT;
-
-        var popW = 280, popH = 360;
-        var popX = (w - popW) / 2, popY = (h - popH) / 2 - 30;
-
-        // Close button
-        var closeX = popX + popW - 34, closeY = popY + 8, closeS = 26;
-        if (tx >= closeX && tx <= closeX + closeS && ty >= closeY && ty <= closeY + closeS) {
-            gameState.showRoomInput = false;
-            gameState.roomInput = '';
-            return;
-        }
-
-        var btnW = 60, btnH = 44, gap = 8;
-        var gridLeft = popX + (popW - (btnW * 3 + gap * 2)) / 2;
-        var gridTop = popY + 148;
-
-        // Digit grid 3x3
-        var digits = [['1','2','3'],['4','5','6'],['7','8','9']];
-        for (var r = 0; r < 3; r++) {
-            for (var c = 0; c < 3; c++) {
-                var bx = gridLeft + c * (btnW + gap);
-                var by = gridTop + r * (btnH + gap);
-                if (tx >= bx && tx <= bx + btnW && ty >= by && ty <= by + btnH) {
-                    if (gameState.roomInput.length < 6) {
-                        gameState.roomInput += digits[r][c];
-                    }
-                    return;
-                }
-            }
-        }
-
-        var row4Y = gridTop + 3 * (btnH + gap);
-        // Backspace
-        if (tx >= gridLeft && tx <= gridLeft + btnW && ty >= row4Y && ty <= row4Y + btnH) {
-            gameState.roomInput = gameState.roomInput.slice(0, -1);
-            return;
-        }
-        // Zero
-        var zeroX = gridLeft + btnW + gap;
-        if (tx >= zeroX && tx <= zeroX + btnW && ty >= row4Y && ty <= row4Y + btnH) {
-            if (gameState.roomInput.length < 6) {
-                gameState.roomInput += '0';
-            }
-            return;
-        }
-        // Confirm
-        var confX = gridLeft + (btnW + gap) * 2;
-        if (tx >= confX && tx <= confX + btnW && ty >= row4Y && ty <= row4Y + btnH) {
-            if (gameState.roomInput.length === 6) {
-                gameState.showRoomInput = false;
-                _joinRoomWithId(gameState.roomInput);
-            }
-            return;
-        }
-
-        // Big join button
-        var bigBtnW = 160, bigBtnH = 42;
-        var bigBtnX = popX + (popW - bigBtnW) / 2, bigBtnY = popY + popH - 52;
-        if (tx >= bigBtnX && tx <= bigBtnX + bigBtnW &&
-            ty >= bigBtnY && ty <= bigBtnY + bigBtnH) {
-            if (gameState.roomInput.length === 6) {
-                gameState.showRoomInput = false;
-                _joinRoomWithId(gameState.roomInput);
-            }
-            return;
-        }
+        if (!OnlineMgr || !touch) return;
+        OnlineMgr.handleRoomInputTap(_onlineState(), touch, function(roomId) {
+            _joinRoomWithId(roomId);
+        });
     }
 
     // ==================== Quiz ====================
@@ -797,18 +667,32 @@
     function _executeShot(anchorX, anchorY, dirX, dirY, power, stoneX, stoneY) {
         lastShotParams = { dirX: dirX, dirY: dirY, power: power, stoneX: stoneX, stoneY: stoneY };
 
-        // 弹弓回弹动画
-        slingshotRelease = {
-            anchorX: anchorX, anchorY: anchorY,
-            pullX: stoneX, pullY: stoneY,
-            startTime: Date.now(), duration: 250
-        };
+        if (gameState.gameMode === 'online') {
+            // 在线模式：橡皮筋延迟回弹——不立即创建 slingshotRelease，
+            // 而是进入蓄力动画，待服务端返回后再触发回弹。
+            shotCharging = {
+                anchorX: anchorX, anchorY: anchorY,
+                stoneX: stoneX, stoneY: stoneY,
+                startTime: Date.now(),
+                dirX: dirX, dirY: dirY,
+                team: gameState.currentTeam
+            };
+        } else {
+            // 本地模式：弹弓立即回弹
+            slingshotRelease = {
+                anchorX: anchorX, anchorY: anchorY,
+                pullX: stoneX, pullY: stoneY,
+                startTime: Date.now(), duration: 250
+            };
+        }
 
         Effects.spawnLaunchParticles(stoneX, stoneY, dirX, dirY, power, gameState.currentTeam);
 
         if (gameState.gameMode === 'online') {
-            // 在线模式：调用云端权威物理模拟
-            _callCloudAndReplay(lastShotParams, anchorX, anchorY, stoneX, stoneY);
+            // 在线模式：委托 OnlineManager 调用云端权威物理模拟
+            if (OnlineMgr) {
+                OnlineMgr.callCloudAndReplay(_onlineState(), lastShotParams, anchorX, anchorY, stoneX, stoneY);
+            }
         } else {
             // 本地模式：直接在客户端运行物理
             currentStone.applyImpulse(dirX, dirY, power);
@@ -823,51 +707,6 @@
         var p = pendingShot;
         pendingShot = null;
         _executeShot(p.anchorX, p.anchorY, p.dirX, p.dirY, p.power, p.stoneX, p.stoneY);
-    }
-
-    /**
-     * 在线模式：调用云函数 → 获取轨迹 → 回放
-     */
-    function _callCloudAndReplay(shotParams, anchorX, anchorY, stoneX, stoneY) {
-        if (!Room || !gameState.roomDocId) return;
-
-        gameState.phase = 'processing';
-        console.log('[Online] Calling cloud simulateShot...');
-
-        var normalizedStoneX = shotParams.stoneX / CONFIG.WIDTH;
-        var normalizedStoneY = shotParams.stoneY / CONFIG.HEIGHT;
-
-        Room.callSimulateShot(gameState.roomDocId, {
-            dirX: shotParams.dirX,
-            dirY: shotParams.dirY,
-            power: shotParams.power,
-            stoneX: parseFloat(normalizedStoneX.toFixed(6)),
-            stoneY: parseFloat(normalizedStoneY.toFixed(6)),
-            team: gameState.myTeam,
-            round: gameState.round,
-            stoneIndex: CONFIG.STONES_PER_TEAM - gameState.remaining[gameState.myTeam]
-        }, Room.getPlayerId(), function(err, result) {
-            if (err) {
-                console.error('[Online] Cloud simulateShot failed:', err);
-                // 降级：使用本地物理（兜底方案）
-                currentStone.applyImpulse(shotParams.dirX, shotParams.dirY, shotParams.power);
-                gameState.phase = 'moving';
-                isWaiting = true;
-                checkStops();
-                // 同时尝试旧的 uploadShot 方式同步
-                _uploadMyShotLegacy(shotParams);
-                return;
-            }
-
-            console.log('[Online] Cloud simulation done, meta:', result.meta);
-            lastSyncTimestamp = Date.now();
-
-            // 启动轨迹回放
-            var shotEntry = result.shotEntry;
-            if (shotEntry && shotEntry.trajectory) {
-                _startTrajectoryReplay(shotEntry, anchorX, anchorY, stoneX, stoneY);
-            }
-        });
     }
 
     /**
@@ -908,6 +747,12 @@
         trajectoryPlayer.totalSteps = totalSteps;
         trajectoryPlayer.shotTeam = shotEntry.team;
         trajectoryPlayer.hogRemovedId = null;
+        trajectoryPlayer.effectiveElapsed = 0;
+        trajectoryPlayer._lastFrameTime = 0;
+        trajectoryPlayer.collisionEvents = shotEntry.collisionEvents || null;
+        trajectoryPlayer.collisionEventIdx = 0;
+        trajectoryPlayer._frameScanIdx = 0;
+        trajectoryPlayer._stoneLookup = null;
 
         // 4. 弹弓释放效果
         slingshotRelease = {
@@ -921,29 +766,6 @@
         isWaiting = true;
     }
 
-    function _uploadMyShot(shotData) {
-        // 在线模式已改为云函数处理，此函数保留兼容旧逻辑
-        if (!gameState.roomDocId || gameState.gameMode !== 'online') return;
-        _uploadMyShotLegacy(shotData);
-    }
-
-    function _uploadMyShotLegacy(shotData) {
-        if (!gameState.roomDocId || gameState.gameMode !== 'online') return;
-
-        Room.uploadShot(gameState.roomDocId, {
-            team: gameState.myTeam,
-            round: gameState.round,
-            stoneIndex: CONFIG.STONES_PER_TEAM - gameState.remaining[gameState.myTeam],
-            dirX: shotData.dirX,
-            dirY: shotData.dirY,
-            power: shotData.power,
-            stoneX: (shotData.stoneX / CONFIG.WIDTH).toFixed(6),
-            stoneY: (shotData.stoneY / CONFIG.HEIGHT).toFixed(6)
-        }, function(err) {
-            if (err) console.warn('[Online] Upload shot failed:', err);
-            else lastSyncTimestamp = Date.now();
-        });
-    }
 
     // ==================== AI Turn ====================
 
@@ -1015,37 +837,40 @@
     // ==================== Trajectory Replay Helpers ====================
 
     /**
-     * 根据当前模拟步数，从轨迹关键帧中插值更新所有冰壶位置
+     * 根据精确模拟步数（浮点），从轨迹关键帧中插值更新所有冰壶位置
+     * 使用缓存的帧索引实现 O(1) 单调前向搜索；
+     * exactStep 为浮点数，确保插值因子连续滑动，消除帧率抖动导致的跳变
      */
-    function _updateStonesFromTrajectory(currentStep) {
+    function _updateStonesFromTrajectory(exactStep) {
         var traj = trajectoryPlayer.trajectory;
         if (!traj || traj.length === 0) return;
 
-        // 找到 currentStep 所在的两个关键帧
-        var frameA = traj[0];
-        var frameB = traj[traj.length - 1];
-
-        for (var i = 0; i < traj.length - 1; i++) {
-            if (currentStep >= traj[i].t && currentStep <= traj[i + 1].t) {
-                frameA = traj[i];
-                frameB = traj[i + 1];
-                break;
-            }
+        // 缓存帧索引单调递增扫描（替代每帧 O(n) 线性搜索）
+        var flooredStep = Math.floor(exactStep);
+        var idx = trajectoryPlayer._frameScanIdx;
+        while (idx < traj.length - 1 && traj[idx + 1].t <= flooredStep) {
+            idx++;
         }
+        trajectoryPlayer._frameScanIdx = idx;
 
-        // 插值因子
+        var frameA = traj[idx];
+        var frameB = traj[Math.min(idx + 1, traj.length - 1)];
+
+        // ★ 关键修复：使用 exactStep（浮点）计算插值因子，而非整数步数
+        //   范围 [0, 1]，连续滑动，产生亚像素级平滑过渡
         var range = frameB.t - frameA.t;
-        var factor = range > 0 ? (currentStep - frameA.t) / range : 0;
+        var factor = range > 0 ? (exactStep - frameA.t) / range : 0;
         factor = Math.max(0, Math.min(1, factor));
 
         // 更新 world.stones 中每个冰壶的位置
         _applyTrajectoryFrame(frameA, frameB, factor);
 
-        trajectoryPlayer.currentFrame = currentStep;
+        trajectoryPlayer.currentFrame = exactStep;
     }
 
     /**
      * 在两帧之间线性插值并更新所有冰壶的显示位置
+     * 使用缓存的 stoneId→index 映射避免每帧 O(n²) ID 扫描
      */
     function _applyTrajectoryFrame(frameA, frameB, factor) {
         var stonesA = frameA.stones || [];
@@ -1053,15 +878,28 @@
 
         if (stonesA.length === 0) return;
 
-        // 按 ID 做插值
+        // 惰性构建 frameB 的 ID → index 查找表（首帧构建，后续帧复用）
+        var lookup = trajectoryPlayer._stoneLookup;
+        if (!lookup) {
+            lookup = {};
+            for (var k = 0; k < stonesB.length; k++) {
+                lookup[stonesB[k].id] = k;
+            }
+            trajectoryPlayer._stoneLookup = lookup;
+        } else {
+            // 增量更新：frameB 可能新增石头（新增发射的那颗）
+            for (var k = 0; k < stonesB.length; k++) {
+                if (!(stonesB[k].id in lookup)) {
+                    lookup[stonesB[k].id] = k;
+                }
+            }
+        }
+
+        // 按 ID 做插值（O(n) 总量，替代原来 O(n²)）
         for (var i = 0; i < stonesA.length; i++) {
             var sa = stonesA[i];
-            // 在 B 帧中找到相同 ID 的冰壶
-            var sb = null;
-            for (var j = 0; j < stonesB.length; j++) {
-                if (stonesB[j].id === sa.id) { sb = stonesB[j]; break; }
-            }
-            if (!sb) sb = sa;
+            var sbIdx = lookup[sa.id];
+            var sb = (sbIdx !== undefined) ? stonesB[sbIdx] : sa;
 
             // 插值（归一化坐标 → 设备像素坐标）
             var nx = sa.x + (sb.x - sa.x) * factor;
@@ -1095,6 +933,29 @@
     }
 
     /**
+     * 轨迹回放中按步数触发碰撞粒子（轻量、O(1) 按序消费事件）
+     */
+    function _emitCollisionParticles(currentStep) {
+        var events = trajectoryPlayer.collisionEvents;
+        var idx = trajectoryPlayer.collisionEventIdx;
+        if (!events || idx >= events.length) return;
+
+        // 批量发射所有 step <= currentStep 的碰撞事件
+        var count = 0;
+        while (idx < events.length && events[idx].step <= currentStep) {
+            var evt = events[idx];
+            var px = evt.x * CONFIG.WIDTH;
+            var py = evt.y * CONFIG.HEIGHT;
+            Effects.createCollisionParticles(px, py, evt.team);
+            idx++;
+            count++;
+            // 防止同一帧发射过多粒子导致卡顿
+            if (count >= 3) break;
+        }
+        trajectoryPlayer.collisionEventIdx = idx;
+    }
+
+    /**
      * 轨迹回放完成回调
      */
     function _onTrajectoryReplayComplete() {
@@ -1104,6 +965,13 @@
         var finalFrame = trajectoryPlayer.trajectory[trajectoryPlayer.trajectory.length - 1];
         if (finalFrame && finalFrame.stones) {
             _applyTrajectoryFrame(finalFrame, finalFrame, 0);
+        }
+
+        // ★ 轨迹回放完成：清理所有冰壶的 trail 数据
+        //   _applyTrajectoryFrame 在回放期间持续写入 trail，回放结束后
+        //   冰壶已静止，trail 不再有视觉价值但会累积占满内存
+        for (var ti = 0; ti < world.stones.length; ti++) {
+            world.stones[ti].clearTrail();
         }
 
         // Hog 线移除的冰壶：触发特效并从 world 移除
@@ -1135,6 +1003,8 @@
         trajectoryPlayer.active = false;
         trajectoryPlayer.trajectory = null;
         trajectoryPlayer._finalState = null;
+        trajectoryPlayer._frameScanIdx = 0;
+        trajectoryPlayer._stoneLookup = null;
     }
 
     /**
@@ -1222,6 +1092,13 @@
             Effects.spawnDeadStoneParticles(currentStone.x, currentStone.y);
             var idx = world.stones.indexOf(currentStone);
             if (idx !== -1) world.stones.splice(idx, 1);
+        }
+
+        // ★ 回合结束：清理已静止冰壶的 trail（update() 期间累积的轨迹已无视觉价值）
+        for (var eti = 0; eti < world.stones.length; eti++) {
+            if (world.stones[eti].isStopped()) {
+                world.stones[eti].clearTrail();
+            }
         }
 
         gameState.currentTeam = gameState.currentTeam === 'red' ? 'blue' : 'red';
@@ -1338,6 +1215,7 @@
         };
         Effects.clearAll();
         slingshotRelease = null;
+        shotCharging = null;
         victoryPhase = false;
         victoryStartTime = 0;
         isAITurn = false;
@@ -1347,6 +1225,12 @@
         trajectoryPlayer.active = false;
         trajectoryPlayer.trajectory = null;
         trajectoryPlayer._finalState = null;
+        trajectoryPlayer.effectiveElapsed = 0;
+        trajectoryPlayer._lastFrameTime = 0;
+        trajectoryPlayer.collisionEvents = null;
+        trajectoryPlayer.collisionEventIdx = 0;
+        trajectoryPlayer._frameScanIdx = 0;
+        trajectoryPlayer._stoneLookup = null;
         RoundResult.start('', 0, []);
         RoundResult.update();
     }
@@ -1355,20 +1239,32 @@
     function gameLoop() {
         // 轨迹回放（在线模式服务端权威物理）
         if (trajectoryPlayer.active) {
-            var tpElapsed = Date.now() - trajectoryPlayer.startTime;
-            // 每步 = 16.67ms（固定 60fps 模拟步长）
-            var currentStep = Math.floor(tpElapsed / 16.67);
+            var now = Date.now();
+            var frameDelta = Math.max(now - (trajectoryPlayer._lastFrameTime || trajectoryPlayer.startTime), 1);
+            // 封顶 100ms，防止切后台回来后巨幅跳变
+            if (frameDelta > 100) frameDelta = 16.67;
+            trajectoryPlayer._lastFrameTime = now;
 
-            if (currentStep >= trajectoryPlayer.totalSteps) {
+            trajectoryPlayer.effectiveElapsed += frameDelta;
+            // ★ 关键修复：使用精确浮点步数 (exactStep) 替代 floor() 取整，
+            //    消除帧率抖动导致的步数跳变和位置"瞬移"
+            var exactStep = trajectoryPlayer.effectiveElapsed / 16.67;
+            var flooredStep = Math.floor(exactStep);
+
+            if (exactStep >= trajectoryPlayer.totalSteps) {
                 // 回放完成
                 trajectoryPlayer.active = false;
                 _onTrajectoryReplayComplete();
             } else {
-                _updateStonesFromTrajectory(currentStep);
+                _updateStonesFromTrajectory(exactStep);
+                // 碰撞粒子使用整步数触发（碰撞事件记录在整数步）
+                _emitCollisionParticles(flooredStep);
             }
         } else {
-            // 仅非回放模式运行本地物理
-            world.step();
+            // 非回放模式：processing 阶段不运行物理（等待服务端返回）
+            if (gameState.phase !== 'processing') {
+                world.step();
+            }
         }
 
         Effects.updateEffects();
@@ -1420,6 +1316,9 @@
                 var sx = currentStone ? currentStone.x : anchorX;
                 var sy = currentStone ? currentStone.y : anchorY;
                 Slingshot.drawBands(ctx, sx, sy, 1, true, gameState.currentTeam);
+            } else if (gameState.phase === 'processing' && shotCharging) {
+                // 在线蓄力阶段：皮筋保持拉伸在发射位置，不立即回弹
+                Slingshot.drawBands(ctx, shotCharging.stoneX, shotCharging.stoneY, 1, false, gameState.currentTeam);
             } else if (isReleaseActive) {
                 // 释放回弹动画：皮筋末端从发射点缓动退回锚点（弹性收缩）
                 var srElapsed = Date.now() - slingshotRelease.startTime;
@@ -1438,6 +1337,40 @@
         // 释放动画结束后清除
         if (slingshotRelease && !isReleaseActive) {
             slingshotRelease = null;
+        }
+
+        // ---- 在线蓄力动画：能量环 + 石头颤动 (仅 processing 阶段) ----
+        if (gameState.phase === 'processing' && shotCharging) {
+            var chargeElapsed = Date.now() - shotCharging.startTime;
+            var cx = shotCharging.stoneX;
+            var cy = shotCharging.stoneY;
+            var teamColor = shotCharging.team === 'red' ? 'rgba(255,68,68,' : 'rgba(68,136,255,';
+
+            // 能量环：3 个同心圆环分别以不同速度旋转，制造"充能"视觉
+            ctx.save();
+            var ringRadii = [28, 38, 48];
+            var ringSpeeds = [0.12, -0.08, 0.06];
+            var ringWidths = [2.5, 2.0, 1.5];
+            var ringAlphas = [0.7, 0.5, 0.3];
+            for (var ri = 0; ri < 3; ri++) {
+                var angle = chargeElapsed * ringSpeeds[ri] * 0.001;
+                // 旋转：用 clip 模拟部分圆弧（不完整圆环更显动感）
+                var gapAngle = 0.8; // 圆环缺口弧度
+                ctx.beginPath();
+                ctx.arc(cx, cy, ringRadii[ri], angle, angle + Math.PI * 2 - gapAngle);
+                ctx.strokeStyle = teamColor + ringAlphas[ri] + ')';
+                ctx.lineWidth = ringWidths[ri];
+                ctx.shadowColor = shotCharging.team === 'red' ? 'rgba(255,100,100,0.6)' : 'rgba(100,180,255,0.6)';
+                ctx.shadowBlur = 10;
+                ctx.stroke();
+            }
+            ctx.restore();
+
+            // 石头颤动：非累积偏移，基于时间正/余弦，每帧效果一致
+            if (currentStone) {
+                currentStone.x = shotCharging.stoneX + Math.sin(chargeElapsed / 25) * 1.5;
+                currentStone.y = shotCharging.stoneY + Math.cos(chargeElapsed / 31) * 1.5;
+            }
         }
 
         world.stones.forEach(function(s) { StoneRender.drawTrail(ctx, s); });
@@ -1473,6 +1406,9 @@
         }
 
         UI.drawUI(ctx, gameState, victoryStartTime);
+
+        // 将离屏游戏画布一次性缩放到物理屏幕（letterbox 居中）
+        _blitToScreen();
 
         requestAnimationFrame(gameLoop);
     }

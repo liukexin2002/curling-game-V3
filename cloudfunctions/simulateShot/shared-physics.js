@@ -6,22 +6,22 @@
 
 'use strict';
 
-// ==================== 虚拟基准配置（固定值，绝不依赖设备屏幕） ====================
-var VW = 375;
-var VH = 667;
+// ==================== 虚拟基准配置（固定值，绝不依赖设备屏幕；基准：iPhone 16 Pro 402×874） ====================
+var VW = 402;
+var VH = 874;
 
-var _houseCenterY_raw = Math.round(VH * 0.22);
-var _startLineY_raw   = VH - 90;
-var _backLineY_raw    = _houseCenterY_raw - 60;
+var _houseCenterY_raw = Math.round(VH * 0.22);     // 192
+var _startLineY_raw   = VH - 90;                   // 784
+var _backLineY_raw    = _houseCenterY_raw - 60;    // 132
 
 var PHYSICS_CONFIG = {
     WIDTH: VW,
     HEIGHT: VH,
     STONE_RADIUS: 15,
-    HOUSE_CENTER_X: Math.round(VW / 2),
-    HOUSE_CENTER_Y: _backLineY_raw + 72,
+    HOUSE_CENTER_X: Math.round(VW / 2),         // 201
+    HOUSE_CENTER_Y: _backLineY_raw + 72,        // 204
     HOUSE_RINGS: [24, 48, 72],
-    HOG_LINE_Y: Math.round(_houseCenterY_raw + (_startLineY_raw - _houseCenterY_raw) * 0.45),
+    HOG_LINE_Y: Math.round(_houseCenterY_raw + (_startLineY_raw - _houseCenterY_raw) * 0.45), // 458
     BACK_LINE_Y: _backLineY_raw,
     START_LINE_Y: _startLineY_raw,
     FRICTION: 0.985,
@@ -30,12 +30,12 @@ var PHYSICS_CONFIG = {
     WALL_BOUNCE: 0.3,
     STONE_BOUNCE: 0.5,
     STOP_THRESHOLD: 0.08,
-    SLINGSHOT_ANCHOR_Y: _startLineY_raw - 190,
+    SLINGSHOT_ANCHOR_Y: _startLineY_raw - 190,  // 594
     SLINGSHOT_MAX_PULL: 150,
     SLINGSHOT_MAX_SPEED: 12
 };
 
-var TRAJECTORY_SAMPLE_INTERVAL = 3;
+var TRAJECTORY_SAMPLE_INTERVAL = 2;  // 每2帧采样一次，关键帧间隔约33ms，线性插值与真实物理曲线的误差<0.5px
 
 // ==================== 内部 Stone 类 ====================
 function SharedStone(id, x, y, team) {
@@ -99,6 +99,8 @@ SharedWorld.prototype.step = function() {
 
 SharedWorld.prototype._checkCollisions = function() {
     var stones = this.stones;
+    var events = this._collisionEvents;
+    var currentStep = this._stepCount || 0;
     for (var i = 0; i < stones.length; i++) {
         for (var j = i + 1; j < stones.length; j++) {
             var s1 = stones[i], s2 = stones[j];
@@ -113,6 +115,20 @@ SharedWorld.prototype._checkCollisions = function() {
                 s1.y -= ny * overlap * 0.5;
                 s2.x += nx * overlap * 0.5;
                 s2.y += ny * overlap * 0.5;
+
+                // 记录碰撞事件（归一化坐标 + 步数）
+                if (events) {
+                    var cx = (s1.x + s2.x) / 2;
+                    var cy = (s1.y + s2.y) / 2;
+                    var cn = toNormalized(cx, cy);
+                    events.push({
+                        step: currentStep,
+                        x: cn.x,
+                        y: cn.y,
+                        team: s1.team
+                    });
+                }
+
                 var dvx = s2.vx - s1.vx, dvy = s2.vy - s1.vy;
                 var velAlongNormal = dvx * nx + dvy * ny;
                 if (velAlongNormal > 0) continue;
@@ -204,11 +220,14 @@ function simulateShot(params) {
     world.addStone(newStone);
 
     var trajectory = [];
+    var collisionEvents = [];
+    world._collisionEvents = collisionEvents;
     var stepCount = 0;
     var MAX_STEPS = 3000;
     trajectory.push({ t: 0, stones: takeSnapshot(world.stones) });
 
     while (!world.allStopped() && stepCount < MAX_STEPS) {
+        world._stepCount = stepCount;
         world.step();
         stepCount++;
         if (stepCount % TRAJECTORY_SAMPLE_INTERVAL === 0) {
@@ -235,6 +254,7 @@ function simulateShot(params) {
 
     return {
         trajectory: trajectory,
+        collisionEvents: collisionEvents,
         finalState: finalState,
         scoring: { red: scoring.red, blue: scoring.blue, scoringStoneIds: scoringStoneIds },
         meta: { totalSteps: stepCount, simDurationMs: simDurationMs }

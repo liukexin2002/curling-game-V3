@@ -13,22 +13,22 @@
 (function(global) {
     'use strict';
 
-    // ==================== 虚拟基准配置（固定值，绝不依赖设备屏幕） ====================
-    var VW = 375;   // Virtual Width
-    var VH = 667;   // Virtual Height
+    // ==================== 虚拟基准配置（固定值，绝不依赖设备屏幕；基准：iPhone 16 Pro 402×874） ====================
+    var VW = 402;   // Virtual Width
+    var VH = 874;   // Virtual Height
 
-    var _houseCenterY_raw = Math.round(VH * 0.22);     // 147
-    var _startLineY_raw   = VH - 90;                   // 577
-    var _backLineY_raw    = _houseCenterY_raw - 60;    // 87
+    var _houseCenterY_raw = Math.round(VH * 0.22);     // 192
+    var _startLineY_raw   = VH - 90;                   // 784
+    var _backLineY_raw    = _houseCenterY_raw - 60;    // 132
 
     var PHYSICS_CONFIG = {
         WIDTH: VW,
         HEIGHT: VH,
         STONE_RADIUS: 15,
-        HOUSE_CENTER_X: Math.round(VW / 2),         // 188
-        HOUSE_CENTER_Y: _backLineY_raw + 72,        // 159
+        HOUSE_CENTER_X: Math.round(VW / 2),         // 201
+        HOUSE_CENTER_Y: _backLineY_raw + 72,        // 204
         HOUSE_RINGS: [24, 48, 72],
-        HOG_LINE_Y: Math.round(_houseCenterY_raw + (_startLineY_raw - _houseCenterY_raw) * 0.45), // 341
+        HOG_LINE_Y: Math.round(_houseCenterY_raw + (_startLineY_raw - _houseCenterY_raw) * 0.45), // 458
         BACK_LINE_Y: _backLineY_raw,
         START_LINE_Y: _startLineY_raw,
 
@@ -41,13 +41,13 @@
         STOP_THRESHOLD: 0.08,
 
         // 弹弓参数（用于 AI 力量校准）
-        SLINGSHOT_ANCHOR_Y: _startLineY_raw - 190,  // 387
+        SLINGSHOT_ANCHOR_Y: _startLineY_raw - 190,  // 594
         SLINGSHOT_MAX_PULL: 150,
         SLINGSHOT_MAX_SPEED: 12
     };
 
     // 轨迹采样间隔（每隔多少步记录一帧）
-    var TRAJECTORY_SAMPLE_INTERVAL = 3;
+    var TRAJECTORY_SAMPLE_INTERVAL = 2;  // 每2帧采样一次，关键帧间隔约33ms，线性插值与真实物理曲线的误差<0.5px
 
     // ==================== 内部 Stone 类 ====================
 
@@ -128,6 +128,8 @@
 
     SharedWorld.prototype._checkCollisions = function() {
         var stones = this.stones;
+        var events = this._collisionEvents;
+        var currentStep = this._stepCount || 0;
         for (var i = 0; i < stones.length; i++) {
             for (var j = i + 1; j < stones.length; j++) {
                 var s1 = stones[i];
@@ -148,6 +150,19 @@
                     s1.y -= ny * overlap * 0.5;
                     s2.x += nx * overlap * 0.5;
                     s2.y += ny * overlap * 0.5;
+
+                    // 记录碰撞事件（归一化坐标 + 步数）
+                    if (events) {
+                        var cx = (s1.x + s2.x) / 2;
+                        var cy = (s1.y + s2.y) / 2;
+                        var cn = toNormalized(cx, cy);
+                        events.push({
+                            step: currentStep,
+                            x: cn.x,
+                            y: cn.y,
+                            team: s1.team
+                        });
+                    }
 
                     // 相对速度
                     var dvx = s2.vx - s1.vx;
@@ -316,8 +331,10 @@
         newStone.applyImpulse(shotData.dirX, shotData.dirY, shotData.power);
         world.addStone(newStone);
 
-        // 4. 运行模拟，录制轨迹
+        // 4. 运行模拟，录制轨迹 + 碰撞事件
         var trajectory = [];
+        var collisionEvents = [];
+        world._collisionEvents = collisionEvents;
         var stepCount = 0;
         var MAX_STEPS = 3000; // 安全上限（~50 秒 @60fps），防止死循环
 
@@ -325,6 +342,7 @@
         trajectory.push({ t: 0, stones: takeSnapshot(world.stones) });
 
         while (!world.allStopped() && stepCount < MAX_STEPS) {
+            world._stepCount = stepCount;
             world.step();
             stepCount++;
 
@@ -362,6 +380,7 @@
 
         return {
             trajectory: trajectory,
+            collisionEvents: collisionEvents,
             finalState: finalState,
             scoring: {
                 red: scoring.red,

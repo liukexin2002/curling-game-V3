@@ -36,43 +36,44 @@ exports.main = async (event, context) => {
             return { success: false, error: 'Room not found' };
         }
 
-        // 2. 获取场上已有冰壶（从 gameStateSnapshot 中读取）
+        // 2. 检查是否为新回合：如果客户端传入的 round 大于快照中的 round，说明上一回合已结束，应清空场地
+        var currentSnapshot = room.gameStateSnapshot || {};
+        var storedRound = currentSnapshot.round || 1;
+        var isNewRound = shotData.round > storedRound;
+
+        // 3. 获取场上已有冰壶（新回合则清空，否则从快照中读取）
         var existingStones = [];
-        if (room.gameStateSnapshot && room.gameStateSnapshot.stones) {
-            existingStones = room.gameStateSnapshot.stones;
+        if (!isNewRound && currentSnapshot.stones) {
+            existingStones = currentSnapshot.stones;
         }
 
-        // 3. 执行权威物理模拟
+        // 4. 执行权威物理模拟
         var result = simulateShot({
             shotData: shotData,
             existingStones: existingStones
         });
 
-        // 4. 构建投壶记录
+        // 5. 构建投壶记录（shotData 直接复用，避免冗余拷贝）
         var shotEntry = {
             team: shotData.team,
             round: shotData.round,
             stoneIndex: shotData.stoneIndex,
-            shotData: {
-                dirX: shotData.dirX,
-                dirY: shotData.dirY,
-                power: shotData.power,
-                stoneX: shotData.stoneX,
-                stoneY: shotData.stoneY
-            },
+            shotData: shotData,
             trajectory: result.trajectory,
+            collisionEvents: result.collisionEvents,
             finalState: result.finalState,
             scoring: result.scoring,
             timestamp: Date.now()
         };
 
-        // 5. 更新游戏状态快照
-        var currentSnapshot = room.gameStateSnapshot || {};
-        var updatedRemaining = Object.assign({}, currentSnapshot.remaining || { red: 5, blue: 5 });
+        // 6. 更新游戏状态快照
+        var curRemaining = currentSnapshot.remaining || { red: 5, blue: 5 };
+        var updatedRemaining = { red: curRemaining.red, blue: curRemaining.blue };
         updatedRemaining[shotData.team] = Math.max(0, (updatedRemaining[shotData.team] || 5) - 1);
 
         // 双方都用完了 → 完整计分
-        var newScores = Object.assign({}, currentSnapshot.scores || { red: 0, blue: 0 });
+        var curScores = currentSnapshot.scores || { red: 0, blue: 0 };
+        var newScores = { red: curScores.red, blue: curScores.blue };
         var isRoundEnd = (updatedRemaining.red === 0 && updatedRemaining.blue === 0);
         if (isRoundEnd) {
             newScores.red += result.scoring.red;
@@ -80,21 +81,29 @@ exports.main = async (event, context) => {
         }
 
         var nextTeam = shotData.team === 'red' ? 'blue' : 'red';
+        var newRound = shotData.round;
 
         var gameStateSnapshot = {
             stones: result.finalState,
             scores: newScores,
-            round: currentSnapshot.round || 1,
+            round: newRound,
             currentTeam: nextTeam,
             remaining: updatedRemaining,
             phase: isRoundEnd ? 'round_end' : 'aiming',
             lastUpdate: Date.now()
         };
 
-        // 6. 原子写入数据库
+        // 回合结束时清空场地数据，确保下一回合从空白状态开始
+        if (isRoundEnd) {
+            gameStateSnapshot.stones = [];
+            gameStateSnapshot.remaining = { red: 5, blue: 5 };
+            gameStateSnapshot.round = newRound + 1;
+        }
+
+        // 6. 原子写入数据库（latestShot 只存最新一次，避免 shotLog 数组无限增长突破 1MB 限制）
         await db.collection('rooms').doc(roomDocId).update({
             data: {
-                shotLog: db.command.push([shotEntry]),
+                latestShot: shotEntry,
                 gameStateSnapshot: gameStateSnapshot
             }
         });

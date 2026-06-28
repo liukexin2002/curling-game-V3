@@ -100,6 +100,11 @@
         remove() {
             this.removed = true;
         }
+
+        /** 清空轨迹数据（释放内存，用于回合/投壶结束后的清理） */
+        clearTrail() {
+            this.trail = [];
+        }
     }
 
     global.CurlingStone = Stone;

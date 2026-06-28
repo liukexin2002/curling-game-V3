@@ -57,7 +57,14 @@ var _modules = [
     './js/render/slingshot.js',
     './js/ai/ai-player.js',
     './js/network/room.js',
+    './js/render/ui/base.js',
+    './js/render/ui/menu.js',
+    './js/render/ui/quiz-popup.js',
+    './js/render/ui/room-popup.js',
+    './js/render/ui/game-hud.js',
+    './js/render/ui/result.js',
     './js/render/ui.js',
+    './js/game/online-manager.js',
     './js/game/main.js'
 ];
 _modules.forEach(function(m) {
